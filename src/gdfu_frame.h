@@ -28,7 +28,11 @@ typedef enum {
     GDFU_PKT_ABORT = 10,
     GDFU_PKT_ERROR = 11,
     GDFU_PKT_SET_TX_POWER = 12,
+    GDFU_PKT_TEST = 13,
+    GDFU_PKT_EXIT = 14,
 } gdfu_packet_type_t;
+
+#define GDFU_NACK_AUTH 16u
 
 /* Header flags (byte 7). MORE: on DATA in a fast-link session, another DATA
  * frame follows straight away, so the target stays silent. Decoders reject

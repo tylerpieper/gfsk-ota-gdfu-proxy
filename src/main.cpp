@@ -93,6 +93,17 @@
 #define PIN_OLED_SCL 6
 #define PIN_OLED_SDA 5
 #define PIN_USER_BUTTON 21 // Wio-SX1262 user button, active low (MeshCore/Meshtastic mapping).
+#elif defined(PROXY_BOARD_HELTEC_WIRELESS_TRACKER_V2)
+#define PIN_NSS 8
+#define PIN_BUSY 13
+#define PIN_DIO1 14
+#define PIN_NRST 12
+#define PIN_SCK 9
+#define PIN_MOSI 10
+#define PIN_MISO 11
+#define PIN_OLED_RST -1
+#define PIN_USER_BUTTON 0 // Heltec Wireless Tracker V2 user button, active low.
+#define PROXY_NO_OLED 1
 #else
 #define BOARD_HELTEC_V3 1
 #define PIN_NSS 8
@@ -185,6 +196,8 @@ enum CmdState : uint8_t {
     CMD_SETPOWER_WAIT,
     CMD_FINISH_WAIT,
     CMD_ABORT_WAIT,
+    CMD_TEST_WAIT,
+    CMD_EXIT_WAIT,
 };
 RfOpKind rfOpKind = RF_OP_NONE;
 RfOpStage rfOpStage = RF_STAGE_TX;
@@ -202,6 +215,11 @@ uint32_t rfOpSeq = 0;    // header fields of the frame in rfOpFrame
 uint32_t rfOpOffset = 0;
 uint8_t rfOpFlags = 0;
 uint8_t rfAckCaps = 0;   // payload byte 0 of the ACK that ended the op
+uint8_t ackExt[16] = {};
+uint8_t ackExtLen = 0;
+uint8_t testRemaining = 0;
+uint8_t testWinPos = 0;
+uint8_t testWinCount = 0;
 // Fast link, agreed in SET_TX_POWER: TX without the TCXO restart, and DATA in
 // bursts of up to GDFU_WINDOW_FRAMES with one ACK each. Otherwise a burst is
 // one frame, as with every older bootloader.
@@ -234,7 +252,10 @@ uint32_t session_total_bytes =
     0; // image size parsed from the START payload; drives the progress bar
 
 gdfu_proxy_state_t proxy_state;
+uint32_t profileFrequencyHz(uint8_t profile);
 uint8_t active_profile = GDFU_DEFAULT_PROFILE;
+uint32_t active_freq_hz = 0;
+uint8_t active_rf_mode = GDFU_RF_MODE_NARROW;
 uint8_t txPowerDbm = GDFU_DEFAULT_TX_POWER_DBM;
 Preferences radioPreferences;
 bool oledReady = false;
@@ -455,8 +476,8 @@ void updateOled(bool force = false) {
     fbText(0, 2, line);
 
     // Radio profile (page 4 left blank as a spacer under the state row).
-    const uint32_t frequency = profileFrequencyHz(active_profile);
-    const uint32_t bandwidth = active_profile == GDFU_PROFILE_ID_868 ? GDFU_RX_BANDWIDTH_868_HZ : GDFU_RX_BANDWIDTH_433_HZ;
+    const uint32_t frequency = active_freq_hz;
+    const uint32_t bandwidth = active_rf_mode == GDFU_RF_MODE_WIDE ? GDFU_RX_BANDWIDTH_WIDE_HZ : GDFU_RX_BANDWIDTH_NARROW_HZ;
     snprintf(line, sizeof(line), "%u.%03uMHZ %uKHZ", frequency / 1000000u,
              (frequency / 1000u) % 1000u, bandwidth / 1000u);
     fbText(0, 4, line);
@@ -498,6 +519,9 @@ void showBootSplash() {
 }
 
 void initOled() {
+#if defined(PROXY_NO_OLED)
+    return;
+#else
     DEBUG_PRINTLN("[OLED] reset pin");
 #if PIN_OLED_RST >= 0
     pinMode(PIN_OLED_RST, OUTPUT);
@@ -554,6 +578,7 @@ void initOled() {
     oledReady = true;
     oledDirty = true;
     showBootSplash();
+#endif
 }
 
 void writeU32(uint8_t *dst, uint32_t value) {
@@ -575,22 +600,32 @@ uint32_t readU32(const uint8_t *src) {
 
 void saveRadioSettings() {
     if (radioPreferences.putUChar("profile", active_profile) != 1 ||
-        radioPreferences.putUChar("txPower", txPowerDbm) != 1) {
+        radioPreferences.putUChar("txPower", txPowerDbm) != 1 ||
+        radioPreferences.putULong("freqHz", active_freq_hz) != 4 ||
+        radioPreferences.putUChar("rfMode", active_rf_mode) != 1) {
         DEBUG_PRINTLN("[NVS] radio settings save failed");
     }
 }
 
 void loadRadioSettings() {
+    active_freq_hz = profileFrequencyHz(active_profile);
     if (!radioPreferences.begin("radio", false)) {
         DEBUG_PRINTLN("[NVS] radio settings unavailable; using defaults");
         return;
     }
     const uint8_t storedProfile = radioPreferences.getUChar("profile", GDFU_DEFAULT_PROFILE);
     const uint8_t storedPower = radioPreferences.getUChar("txPower", GDFU_DEFAULT_TX_POWER_DBM);
+    const uint8_t normProfile =
+        (storedProfile == GDFU_PROFILE_ID_CUSTOM) ? GDFU_PROFILE_ID_CUSTOM : gdfu_radio_settings_normalize(storedProfile, storedPower).profile;
     const gdfu_radio_settings_t settings = gdfu_radio_settings_normalize(storedProfile, storedPower);
-    active_profile = settings.profile;
+    active_profile = normProfile;
     txPowerDbm = settings.tx_power_dbm;
+    const uint32_t storedFreq = radioPreferences.getULong("freqHz", profileFrequencyHz(active_profile));
+    const uint8_t storedMode = radioPreferences.getUChar("rfMode", GDFU_RF_MODE_NARROW);
+    active_freq_hz = (storedFreq >= 150000000u && storedFreq <= 960000000u) ? storedFreq : profileFrequencyHz(active_profile);
+    active_rf_mode = (storedMode == GDFU_RF_MODE_WIDE) ? GDFU_RF_MODE_WIDE : GDFU_RF_MODE_NARROW;
     if (!radioPreferences.isKey("profile") || !radioPreferences.isKey("txPower") ||
+        !radioPreferences.isKey("freqHz") || !radioPreferences.isKey("rfMode") ||
         storedProfile != active_profile || storedPower != txPowerDbm) {
         saveRadioSettings();
     }
@@ -606,14 +641,20 @@ uint64_t generate_session_id() {
 void publishStatus(uint8_t state) {
     if (pCharStatus == nullptr)
         return;
-    // [0] state [1..4] accepted BE [5..8] confirmed BE [9] last_error [10] ACK RSSI (int8, 0 = none).
-    // Byte 10 is a trailing extension; gdfu-application parseStatus() requires >= 10 bytes.
-    uint8_t status[11] = {
-        state, 0, 0, 0, 0, 0, 0, 0, 0, proxy_state.last_error, static_cast<uint8_t>(lastAckRssi),
-    };
+    // [0] state [1..4] accepted BE [5..8] confirmed BE [9] last_error [10] ACK RSSI (int8, 0 = none)
+    // [11] ackExtLen [12..12+ackExtLen-1] ackExt (TEST/extended ACK payload).
+    uint8_t status[12 + sizeof(ackExt)] = {};
+    status[0] = state;
     writeU32(&status[1], accepted_bytes);
     writeU32(&status[5], confirmed_bytes);
-    pCharStatus->setValue(status, sizeof(status));
+    status[9] = proxy_state.last_error;
+    status[10] = static_cast<uint8_t>(lastAckRssi);
+    const uint8_t extLen = ackExtLen <= sizeof(ackExt) ? ackExtLen : static_cast<uint8_t>(sizeof(ackExt));
+    status[11] = extLen;
+    if (extLen > 0) {
+        memcpy(&status[12], ackExt, extLen);
+    }
+    pCharStatus->setValue(status, 12u + extLen);
     if (deviceConnected) {
         pCharStatus->notify();
     }
@@ -626,9 +667,10 @@ void publishDiscovery() {
     if (pCharDiscovery == nullptr)
         return;
     uint32_t now = millis();
-    // [count][count x 8-byte record][count x board_id]: old apps ignore the trailer.
-    uint8_t payload[1 + GDFU_PROXY_DISCOVERY_CAPACITY * 9] = {};
+    // [count][count x 8B record][count x board_id][count x (1B caps + 8B nonce)]
+    uint8_t payload[1 + GDFU_PROXY_DISCOVERY_CAPACITY * 18] = {};
     uint8_t boards[GDFU_PROXY_DISCOVERY_CAPACITY] = {};
+    uint8_t ext[GDFU_PROXY_DISCOVERY_CAPACITY * 9] = {};
     uint8_t live = 0;
 
     for (size_t i = 0; i < proxy_state.beacon_count; ++i) {
@@ -641,13 +683,18 @@ void publishDiscovery() {
             uint16_t ttl_s = static_cast<uint16_t>((GDFU_PROXY_DISCOVERY_TTL_MS - age) / 1000u);
             writeU16(&payload[offset + 6], ttl_s);
             boards[live] = proxy_state.beacons[i].board;
+            ext[live * 9] = proxy_state.beacons[i].caps;
+            memcpy(&ext[live * 9 + 1], proxy_state.beacons[i].nonce, GDFU_PROXY_NONCE_LEN);
             ++live;
         }
     }
 
     payload[0] = live;
-    memcpy(&payload[1 + live * 8], boards, live);
-    pCharDiscovery->setValue(payload, 1 + live * 9);
+    if (live > 0) {
+        memcpy(&payload[1 + live * 8], boards, live);
+        memcpy(&payload[1 + live * 9], ext, live * 9u);
+    }
+    pCharDiscovery->setValue(payload, 1 + live * 18u);
     if (deviceConnected) {
         pCharDiscovery->notify();
     }
@@ -657,13 +704,20 @@ void publishDiscovery() {
 void publishConfig() {
     if (pCharConfig == nullptr)
         return;
-    uint8_t cfg[18] = {};
+    uint8_t cfg[19] = {};
     cfg[0] = active_profile;
-    writeU32(&cfg[1], profileFrequencyHz(active_profile));
+    writeU32(&cfg[1], active_freq_hz);
     cfg[5] = txPowerDbm;
-    writeU32(&cfg[6], GDFU_BITRATE_BPS);
-    writeU32(&cfg[10], GDFU_DEVIATION_HZ);
-    writeU32(&cfg[14], active_profile == GDFU_PROFILE_ID_868 ? GDFU_RX_BANDWIDTH_868_HZ : GDFU_RX_BANDWIDTH_433_HZ);
+    const uint32_t bitrate =
+        (active_rf_mode == GDFU_RF_MODE_WIDE) ? GDFU_BITRATE_WIDE_BPS : GDFU_BITRATE_BPS;
+    const uint32_t dev =
+        (active_rf_mode == GDFU_RF_MODE_WIDE) ? GDFU_DEVIATION_WIDE_HZ : GDFU_DEVIATION_HZ;
+    const uint32_t rxBw =
+        (active_rf_mode == GDFU_RF_MODE_WIDE) ? GDFU_RX_BANDWIDTH_WIDE_HZ : GDFU_RX_BANDWIDTH_NARROW_HZ;
+    writeU32(&cfg[6], bitrate);
+    writeU32(&cfg[10], dev);
+    writeU32(&cfg[14], rxBw);
+    cfg[18] = active_rf_mode;
     pCharConfig->setValue(cfg, sizeof(cfg));
 }
 
@@ -694,6 +748,10 @@ void clearTransfer() {
     session_total_bytes = 0;
     powerSynced = false;
     fastLink = false;
+    ackExtLen = 0;
+    testRemaining = 0;
+    testWinPos = 0;
+    testWinCount = 0;
     cancelRfOperation();
     gdfu_proxy_abort(&proxy_state);
 }
@@ -751,13 +809,23 @@ bool decodeAirFrame(const uint8_t *fifo, size_t len, gdfu_frame_t *out) {
     return false;
 }
 
-int reinitRadio(uint8_t profile) {
-    const uint32_t frequency = profileFrequencyHz(profile);
+int reinitRadioEx(uint8_t profile, uint32_t frequency, uint8_t rf_mode) {
+    const uint32_t rxBw =
+        (rf_mode == GDFU_RF_MODE_WIDE) ? GDFU_RX_BANDWIDTH_WIDE_HZ : GDFU_RX_BANDWIDTH_NARROW_HZ;
+#if defined(PROXY_RADIO_SX1276)
     const RADIO_CONFIG_TYPE config = {
         {PIN_NSS, PIN_NRST, PIN_BUSY, PIN_DIO1, PIN_SCK, PIN_MOSI, PIN_MISO},
         frequency,
-        profile == GDFU_PROFILE_ID_868 ? GDFU_RX_BANDWIDTH_868_HZ : GDFU_RX_BANDWIDTH_433_HZ,
+        rxBw,
         static_cast<int8_t>(txPowerDbm)};
+#else
+    const RADIO_CONFIG_TYPE config = {
+        {PIN_NSS, PIN_NRST, PIN_BUSY, PIN_DIO1, PIN_SCK, PIN_MOSI, PIN_MISO},
+        frequency,
+        rxBw,
+        static_cast<int8_t>(txPowerDbm),
+        rf_mode};
+#endif
     RADIO_SET_CONFIG(config);
     const int state = RADIO_INIT();
     // Radio init leaves the chip in standby: force serviceRadioQueue to
@@ -766,10 +834,17 @@ int reinitRadio(uint8_t profile) {
     radioReady = (state == RADIO_STATUS_OK);
     if (radioReady) {
         active_profile = profile;
+        active_freq_hz = frequency;
+        active_rf_mode = rf_mode;
         oledDirty = true;
         publishConfig();
     }
     return state;
+}
+
+[[maybe_unused]] int reinitRadio(uint8_t profile) {
+    const uint32_t freq = (profile == GDFU_PROFILE_ID_CUSTOM) ? active_freq_hz : profileFrequencyHz(profile);
+    return reinitRadioEx(profile, freq, active_rf_mode);
 }
 
 // Non-blocking RF operation state. sendGdfuFrame arms a transmit and returns
@@ -830,6 +905,39 @@ bool sendGdfuFrame(uint8_t type, const uint8_t *payload, uint16_t length, uint32
     rfOpTimeoutMs = timeout_ms;
     rfOpMaxRetries = max_retries;
     rfOpAttempt = 1;
+    if (!rfOpArm()) {
+        rfOpKind = RF_OP_NONE;
+        return false;
+    }
+    return true;
+}
+
+static void loadTestFrame() {
+    const uint8_t i = testWinPos++;
+    const bool more = (i + 1u) < testWinCount;
+    rfOpSeq = proxy_state.next_sequence + i;
+    rfOpOffset = 0u;
+    rfOpFlags = more ? GDFU_FLAG_MORE : 0u;
+    rfOpPayloadLen = GDFU_MAX_PAYLOAD;
+    rfOpPayload[0] = 0x01u;
+    for (uint16_t k = 1u; k < GDFU_MAX_PAYLOAD; ++k) {
+        rfOpPayload[k] = static_cast<uint8_t>((rfOpSeq + k) & 0xFFu);
+    }
+}
+
+static bool startTestWindow() {
+    if (rfOpKind != RF_OP_NONE || testRemaining == 0u)
+        return false;
+    rfOpKind = RF_OP_CONTROL;
+    rfOpType = GDFU_PKT_TEST;
+    rfOpTimeoutMs = GDFU_DATA_RETRY_TIMEOUT_MS;
+    rfOpMaxRetries = GDFU_MAX_RETRIES;
+    rfOpAttempt = 1u;
+    rfAckCaps = 0;
+    testWinPos = 0u;
+    testWinCount = (testRemaining > GDFU_WINDOW_FRAMES) ? static_cast<uint8_t>(GDFU_WINDOW_FRAMES)
+                                                        : testRemaining;
+    loadTestFrame();
     if (!rfOpArm()) {
         rfOpKind = RF_OP_NONE;
         return false;
@@ -926,6 +1034,13 @@ void rfOpFailAttempt() {
             rfOpStage = RF_STAGE_RETRY;
             return;
         }
+        if (rfOpType == GDFU_PKT_TEST && testWinCount > 0u) {
+            rfOpFlags = 0u;
+            if (!rfOpArm()) {
+                rfOpFinish(false);
+            }
+            return;
+        }
         if (!rfOpArm()) {
             rfOpFinish(false);
         }
@@ -942,6 +1057,13 @@ void serviceRfOps() {
     if (rfOpStage == RF_STAGE_RETRY) {
         if (rfOpRetryDelayUntil > millis())
             return;
+        if (rfOpType == GDFU_PKT_TEST && testWinCount > 0u) {
+            rfOpFlags = 0u;
+            if (!rfOpArm()) {
+                rfOpFinish(false);
+            }
+            return;
+        }
         if (!rfOpArm()) {
             rfOpFinish(false);
             return;
@@ -957,7 +1079,11 @@ void serviceRfOps() {
             return;
         }
         if (poll == RADIO_STATUS_OK && (rfOpFlags & GDFU_FLAG_MORE) != 0) {
-            loadBurstFrame();
+            if (rfOpKind == RF_OP_DATA) {
+                loadBurstFrame();
+            } else {
+                loadTestFrame();
+            }
             if (!rfOpArm())
                 rfOpFailAttempt();
             return;
@@ -991,11 +1117,21 @@ void serviceRfOps() {
                         rx_frame.sequence == rfOpSeq) {
                         lastAckRssi = rssi < 0 ? rssi : -1;
                         if (rx_frame.type == GDFU_PKT_ACK) {
-                            // The ACK answers the burst's last frame; later bursts number on from it.
-                            proxy_state.next_sequence = rfOpSeq;
-                            gdfu_proxy_on_ack(&proxy_state, rx_frame.session_id,
-                                              rx_frame.sequence, rx_frame.offset, millis());
+                            if (rfOpKind == RF_OP_DATA) {
+                                // The ACK answers the burst's last frame; later bursts number on from it.
+                                proxy_state.next_sequence = rfOpSeq;
+                                gdfu_proxy_on_ack(&proxy_state, rx_frame.session_id,
+                                                  rx_frame.sequence, rx_frame.offset, millis());
+                            } else {
+                                proxy_state.next_sequence = rfOpSeq + 1u;
+                            }
                             rfAckCaps = rx_frame.length > 0 ? rx_frame.payload[0] : 0;
+                            ackExtLen = rx_frame.length > sizeof(ackExt)
+                                            ? static_cast<uint8_t>(sizeof(ackExt))
+                                            : static_cast<uint8_t>(rx_frame.length);
+                            if (ackExtLen > 0) {
+                                memcpy(ackExt, rx_frame.payload, ackExtLen);
+                            }
                             rfOpFinish(true);
                             return;
                         }
@@ -1105,7 +1241,7 @@ void serviceRadioQueue() {
             if (++rxFailStreak >= 50) {
                 rxFailStreak = 0;
                 DEBUG_PRINTLN("[RF] RX restart failed; reinitializing radio");
-                reinitRadio(active_profile);
+                reinitRadioEx(active_profile, active_freq_hz, active_rf_mode);
             }
         }
         return;
@@ -1136,10 +1272,11 @@ void serviceRadioQueue() {
         oledDirty = true;
         DEBUG_SERIAL("[RX] beacon target=%08lX profile=%u rssi=%d\n", (unsigned long)bcn.target_id,
                      (unsigned)bcn.profile, (int)rssi);
-        // Board ID: beacon payload byte 0; older bootloaders send none (0 = unknown).
-        // Capabilities: payload byte 1, from bootloaders with the fast link.
+        // Board ID: payload[0], Caps: payload[1], Nonce: payload[2..9].
+        const uint8_t *nonce = bcn.length >= 10 ? &bcn.payload[2] : nullptr;
+        const size_t nonceLen = bcn.length >= 10 ? GDFU_PROXY_NONCE_LEN : 0u;
         gdfu_proxy_on_beacon(&proxy_state, bcn.target_id, bcn.profile, bcn.length > 0 ? bcn.payload[0] : 0u,
-                             bcn.length > 1 ? bcn.payload[1] : 0u, rssi, millis());
+                             bcn.length > 1 ? bcn.payload[1] : 0u, nonce, nonceLen, rssi, millis());
         publishDiscovery();
     } else {
         static uint32_t lastDump = 0;
@@ -1739,7 +1876,7 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
             return;
         }
         uint8_t cmd = static_cast<uint8_t>(val[0]);
-        if (cmd == 2 && val.length() - 1 > GDFU_MAX_PAYLOAD) {
+        if ((cmd == 2 || cmd == 6 || cmd == 7) && val.length() - 1 > GDFU_MAX_PAYLOAD) {
             proxy_state.last_error = 5; // malformed BLE command
             publishStatus(STATUS_ERROR);
             return;
@@ -1747,6 +1884,7 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
         if (cmd == 1 && val.length() >= 5) { // SELECT_TARGET
             uint32_t tid = readU32(reinterpret_cast<const uint8_t *>(&val[1]));
             proxy_state.last_error = 0;
+            ackExtLen = 0;
             [[maybe_unused]] uint32_t age = 0xFFFFFFFF;
             for (size_t i = 0; i < proxy_state.beacon_count; ++i) {
                 if (proxy_state.beacons[i].target_id == tid)
@@ -1775,6 +1913,12 @@ class CommandCallbacks : public BLECharacteristicCallbacks {
         } else if (cmd == 5) { // FINISH_DFU [flags]
             pendingFinishFlags = val.length() > 1 ? static_cast<uint8_t>(val[1]) : 0u;
             pendingCmd = 5;
+        } else if (cmd == 6 || cmd == 7) { // TEST_DFU / EXIT_DFU
+            pendingPayloadLen = val.length() > 1 ? val.length() - 1 : 0;
+            for (size_t i = 0; i < pendingPayloadLen; ++i)
+                pendingPayload[i] = static_cast<uint8_t>(val[i + 1]);
+            pendingCmd = cmd;
+            publishStatus(STATUS_BUSY);
         }
     }
 };
@@ -1797,12 +1941,36 @@ class ConfigCallbacks : public BLECharacteristicCallbacks {
             return;
         }
         uint8_t profile = static_cast<uint8_t>(val[0]);
-        if (profile < GDFU_PROFILE_ID_433 || profile > GDFU_PROFILE_ID_915) {
-            proxy_state.last_error = 2; // profile mismatch
+        uint32_t freq_hz = active_freq_hz;
+        uint8_t rf_mode = GDFU_RF_MODE_NARROW;
+        if (val.length() == 1) {
+            if (profile < GDFU_PROFILE_ID_433 || profile > GDFU_PROFILE_ID_915) {
+                proxy_state.last_error = 2; // profile mismatch
+                publishStatus(STATUS_ERROR);
+                return;
+            }
+            freq_hz = profileFrequencyHz(profile);
+        } else if (val.length() == 6) {
+            if (profile != GDFU_PROFILE_ID_CUSTOM &&
+                (profile < GDFU_PROFILE_ID_433 || profile > GDFU_PROFILE_ID_915)) {
+                proxy_state.last_error = 2;
+                publishStatus(STATUS_ERROR);
+                return;
+            }
+            freq_hz = readU32(reinterpret_cast<const uint8_t *>(&val[1]));
+            rf_mode = static_cast<uint8_t>(val[5]);
+            if (freq_hz < 150000000u || freq_hz > 960000000u ||
+                (rf_mode != GDFU_RF_MODE_NARROW && rf_mode != GDFU_RF_MODE_WIDE)) {
+                proxy_state.last_error = 2;
+                publishStatus(STATUS_ERROR);
+                return;
+            }
+        } else {
+            proxy_state.last_error = 5;
             publishStatus(STATUS_ERROR);
             return;
         }
-        if (reinitRadio(profile) == RADIO_STATUS_OK) {
+        if (reinitRadioEx(profile, freq_hz, rf_mode) == RADIO_STATUS_OK) {
             saveRadioSettings();
             return;
         }
@@ -1828,7 +1996,7 @@ class TxPowerCallbacks : public BLECharacteristicCallbacks {
 
         const uint8_t oldPowerDbm = txPowerDbm;
         txPowerDbm = static_cast<uint8_t>(val[0]);
-        if (reinitRadio(active_profile) == RADIO_STATUS_OK) {
+        if (reinitRadioEx(active_profile, active_freq_hz, active_rf_mode) == RADIO_STATUS_OK) {
             saveRadioSettings();
             publishTxPower();
             return;
@@ -1836,7 +2004,7 @@ class TxPowerCallbacks : public BLECharacteristicCallbacks {
 
         // Keep the advertised setting truthful if the new radio initialization fails.
         txPowerDbm = oldPowerDbm;
-        reinitRadio(active_profile);
+        reinitRadioEx(active_profile, active_freq_hz, active_rf_mode);
         proxy_state.last_error = ERROR_RADIO;
         publishStatus(STATUS_ERROR);
     }
@@ -1901,7 +2069,10 @@ void serviceStandbyButton() {
 
 void setup() {
 #if DEBUG
-    Serial.begin(115200); // Heltec V3/LoRa32: UART0 -> USB bridge; XIAO S3: USB CDC
+    Serial.begin(115200); // Heltec V3/LoRa32: UART0 -> USB bridge; XIAO S3/Tracker V2: USB CDC
+#if defined(ARDUINO_USB_CDC_ON_BOOT) && ARDUINO_USB_CDC_ON_BOOT
+    delay(500);
+#endif
     DEBUG_PRINTLN("[BOOT] start");
 #endif
     gpio_deep_sleep_hold_dis();
@@ -1932,7 +2103,7 @@ void setup() {
     loadRadioSettings();
     gdfu_proxy_init(&proxy_state);
     DEBUG_PRINTLN("[BOOT] radio");
-    [[maybe_unused]] int initState = reinitRadio(active_profile);
+    [[maybe_unused]] int initState = reinitRadioEx(active_profile, active_freq_hz, active_rf_mode);
     DEBUG_SERIAL("[BOOT] radio init: %d\n", initState);
     updateOled(true);
 
@@ -1947,7 +2118,10 @@ void setup() {
 
     BLECharacteristic *version =
         service->createCharacteristic(CHAR_VERSION_UUID, BLECharacteristic::PROPERTY_READ);
-    uint8_t versionData[] = {0x01, 0x01, 0x00, 0x00, 0x00, 0x07, 0x00, 0xC0};
+    uint8_t versionData[] = {
+        0x01, 0x01, 0x00, 0x00,
+        static_cast<uint8_t>(GDFU_CAP_FAST_LINK | GDFU_CAP_AUTH | GDFU_CAP_TEST),
+        0x0F, 0x03, GDFU_MAX_PAYLOAD};
     version->setValue(versionData, sizeof(versionData));
     BLECharacteristic *release =
         service->createCharacteristic(CHAR_RELEASE_UUID, BLECharacteristic::PROPERTY_READ);
@@ -2105,6 +2279,43 @@ void loop() {
                 publishStatus(STATUS_ERROR);
             }
             break;
+        case CMD_TEST_WAIT:
+            if (ok && testRemaining > testWinCount) {
+                testRemaining -= testWinCount;
+                testWinCount = 0u;
+                if (!startTestWindow()) {
+                    cmdState = CMD_NONE;
+                    testRemaining = 0u;
+                    proxy_state.last_error = ERROR_RADIO;
+                    publishStatus(STATUS_ERROR);
+                }
+            } else {
+                cmdState = CMD_NONE;
+                testRemaining = 0u;
+                testWinCount = 0u;
+                if (ok) {
+                    proxy_state.last_error = ERROR_NONE;
+                    publishStatus(STATUS_IDLE);
+                } else {
+                    if (proxy_state.last_error == ERROR_NONE) {
+                        proxy_state.last_error = ERROR_RADIO;
+                    }
+                    publishStatus(STATUS_ERROR);
+                }
+            }
+            break;
+        case CMD_EXIT_WAIT:
+            cmdState = CMD_NONE;
+            if (ok) {
+                clearTransfer();
+                publishStatus(STATUS_IDLE);
+            } else {
+                if (proxy_state.last_error == ERROR_NONE) {
+                    proxy_state.last_error = ERROR_RADIO;
+                }
+                publishStatus(STATUS_ERROR);
+            }
+            break;
         case CMD_NONE:
             break;
         }
@@ -2135,6 +2346,7 @@ void loop() {
             shownError = ERROR_NONE;
             errorCount = 0;
             lastAckRssi = 0;
+            ackExtLen = 0;
             // dfu_start_packet_t from the flasher is packed little-endian
             // ("<B3xIII"): the application size sits at bytes 12..15 and drives
             // the progress bar. The proxy's own fallback payload (below) carries a
@@ -2169,9 +2381,9 @@ void loop() {
                 // window (5 attempts, 200 ms apart) inside the RF op; the
                 // SET_TX_POWER chain continues from the completion block above.
                 // START ACK arrives only after the target erases the full
-                // image region (~9 s for 109 pages on nRF52840), so the ACK
-                // window is 15 s — beyond GDFU_CONTROL_TIMEOUT_MS.
-                if (sendGdfuFrame(GDFU_PKT_START, start, startLen, 15000,
+                // image region (~9 s for 109 pages, ~15-17 s for ~713 KB Meshtastic
+                // images on nRF52840), so allow 30 s.
+                if (sendGdfuFrame(GDFU_PKT_START, start, startLen, 30000,
                                   GDFU_MAX_RETRIES)) {
                     cmdState = CMD_START_WAIT;
                 } else {
@@ -2200,11 +2412,12 @@ void loop() {
                 publishStatus(STATUS_IDLE);
             }
         } else if (cmd == 4) { // RESET_RADIO
-            reinitRadio(active_profile);
+            reinitRadioEx(active_profile, active_freq_hz, active_rf_mode);
             clearTransfer();
             publishStatus(radioReady ? STATUS_IDLE : STATUS_ERROR);
         } else if (cmd == 5) { // FINISH_DFU
             // Older apps send no flags: an empty FINISH, as before.
+            ackExtLen = 0;
             uint8_t const finishFlags = pendingFinishFlags;
             if (sendGdfuFrame(GDFU_PKT_FINISH, &finishFlags, finishFlags ? 1u : 0u,
                               GDFU_FINISH_ACK_TIMEOUT_MS, GDFU_MAX_RETRIES)) {
@@ -2212,6 +2425,77 @@ void loop() {
             } else {
                 proxy_state.last_error = ERROR_RADIO;
                 publishStatus(STATUS_ERROR);
+            }
+        } else if (cmd == 6) { // TEST_DFU
+            if (proxy_state.phase != GDFU_PROXY_SELECTED || pendingPayloadLen == 0) {
+                proxy_state.last_error = (proxy_state.phase != GDFU_PROXY_SELECTED) ? 3u : 5u;
+                publishStatus(STATUS_ERROR);
+            } else {
+                shownError = ERROR_NONE;
+                errorCount = 0;
+                lastAckRssi = 0;
+                ackExtLen = 0;
+                if (pendingPayload[0] == 0x00u) {
+                    proxy_state.session_id = generate_session_id();
+                    proxy_state.next_sequence = 0u;
+                    proxy_state.last_error = ERROR_NONE;
+                    testRemaining = 0u;
+                    testWinCount = 0u;
+                    if (sendGdfuFrame(GDFU_PKT_TEST, pendingPayload, static_cast<uint16_t>(pendingPayloadLen),
+                                      GDFU_CONTROL_TIMEOUT_MS, GDFU_MAX_RETRIES)) {
+                        cmdState = CMD_TEST_WAIT;
+                    } else {
+                        proxy_state.last_error = ERROR_RADIO;
+                        publishStatus(STATUS_ERROR);
+                    }
+                } else if (pendingPayload[0] == 0x01u) {
+                    if (proxy_state.session_id == 0u) {
+                        proxy_state.last_error = 6u;
+                        publishStatus(STATUS_ERROR);
+                    } else if (pendingPayloadLen == 2u) {
+                        uint8_t cnt = pendingPayload[1];
+                        if (cnt == 0u) cnt = 1u;
+                        if (cnt > 64u) cnt = 64u;
+                        testRemaining = cnt;
+                        if (startTestWindow()) {
+                            cmdState = CMD_TEST_WAIT;
+                        } else {
+                            testRemaining = 0u;
+                            proxy_state.last_error = ERROR_RADIO;
+                            publishStatus(STATUS_ERROR);
+                        }
+                    } else {
+                        testRemaining = 0u;
+                        testWinCount = 0u;
+                        if (sendGdfuFrame(GDFU_PKT_TEST, pendingPayload, static_cast<uint16_t>(pendingPayloadLen),
+                                          GDFU_CONTROL_TIMEOUT_MS, GDFU_MAX_RETRIES)) {
+                            cmdState = CMD_TEST_WAIT;
+                        } else {
+                            proxy_state.last_error = ERROR_RADIO;
+                            publishStatus(STATUS_ERROR);
+                        }
+                    }
+                } else {
+                    proxy_state.last_error = 5u;
+                    publishStatus(STATUS_ERROR);
+                }
+            }
+        } else if (cmd == 7) { // EXIT_DFU
+            if (proxy_state.phase != GDFU_PROXY_SELECTED || pendingPayloadLen != 16u) {
+                proxy_state.last_error = (proxy_state.phase != GDFU_PROXY_SELECTED) ? 3u : 5u;
+                publishStatus(STATUS_ERROR);
+            } else {
+                proxy_state.session_id = generate_session_id();
+                proxy_state.next_sequence = 0u;
+                proxy_state.last_error = ERROR_NONE;
+                ackExtLen = 0;
+                if (sendGdfuFrame(GDFU_PKT_EXIT, pendingPayload, static_cast<uint16_t>(pendingPayloadLen),
+                                  GDFU_CONTROL_TIMEOUT_MS, GDFU_MAX_RETRIES)) {
+                    cmdState = CMD_EXIT_WAIT;
+                } else {
+                    proxy_state.last_error = ERROR_RADIO;
+                    publishStatus(STATUS_ERROR);
+                }
             }
         }
     }

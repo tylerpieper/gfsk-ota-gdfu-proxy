@@ -230,7 +230,7 @@ async def main() -> None:
         print(f"[3] Sending START_DFU (sd={sd_size} B, bl={bl_size} B, app={0 if sd_size or bl_size else total_bytes} B)...")
         await gatt.write(COMMAND_UUID, start_dfu_command(total_bytes, sd_size, bl_size), response=True)
         streaming = False
-        for _ in range(25):
+        for _ in range(40):
             status = parse_status(await gatt.read_notification(1.0) or b"")
             if status and status[0] == 3:
                 streaming = True
@@ -285,7 +285,9 @@ async def main() -> None:
             for _ in range(15):
                 status = parse_status(await gatt.read_notification(1.0) or b"")
                 if status and status[0] == 1 and status[3] == 0:
-                    print("=== FIRMWARE FLASH PROCESS COMPLETED SUCCESSFULLY! ===")
+                    total_elapsed = time.monotonic() - started
+                    rate_kbps = (total_bytes / 1024.0) / total_elapsed if total_elapsed > 0 else 0.0
+                    print(f"=== FIRMWARE FLASH PROCESS COMPLETED SUCCESSFULLY! ({total_bytes} B in {total_elapsed:.2f} s, {rate_kbps:.2f} KB/s) ===")
                     break
                 if status and status[0] == 4:
                     raise SystemExit(f"ERROR: postvalidation failed (proxy error {status[3]})")

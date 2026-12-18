@@ -30,6 +30,7 @@ struct SX1262Config {
     uint32_t frequency_hz;
     uint32_t rx_bandwidth_hz;
     int8_t tx_power_dbm;
+    uint8_t rf_mode;
 };
 
 void sx1262_set_config(const SX1262Config &config);

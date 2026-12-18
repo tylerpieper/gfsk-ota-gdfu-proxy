@@ -6,38 +6,46 @@
 #define GDFU_PROTOCOL_VERSION 1u
 #define GDFU_MAX_PAYLOAD 192u
 #define GDFU_BEACON_INTERVAL_MS 5000u
-#define GDFU_SESSION_TIMEOUT_MS 30000u
+#define GDFU_SESSION_TIMEOUT_MS 45000u
 #define GDFU_DATA_ACK_TIMEOUT_MS 2000u // target: receive window per idle tick
 // Proxy, per DATA attempt (transmit and ACK window). A DATA round trip takes
 // under 15 ms, so a lost frame is resent after 100 ms instead of 2 s; 40 total
 // transmissions keep the per-frame retry budget near 5 s.
-#define GDFU_DATA_RETRY_TIMEOUT_MS 100u
+#define GDFU_DATA_RETRY_TIMEOUT_MS 200u
 #define GDFU_DATA_MAX_TX 40u
 
-// Fast link (BEACON capability bit 0, agreed in SET_TX_POWER). Both radios keep
-// the TCXO running, a reply goes out GDFU_FAST_TURNAROUND_US after the frame it
-// answers instead of about 8 ms, and the proxy sends up to GDFU_WINDOW_FRAMES
-// DATA frames per ACK. The app keeps 8 chunks unconfirmed, so bursts of 4 let
-// it refill one half of the queue over BLE while the other half is on air.
-// SX1262 boards only.
 #define GDFU_CAP_FAST_LINK 0x01u
+#define GDFU_CAP_AUTH      0x02u
+#define GDFU_CAP_TEST      0x04u
 #define GDFU_FAST_TURNAROUND_US 3000u
 #define GDFU_WINDOW_FRAMES 4u
 #define GDFU_CONTROL_TIMEOUT_MS 10000u
 #define GDFU_FINISH_ACK_TIMEOUT_MS 2000u
 #define GDFU_MAX_RETRIES 5u
-#define GDFU_MIN_TX_POWER_DBM 10u
+#define GDFU_MIN_TX_POWER_DBM 1u
 #define GDFU_MAX_TX_POWER_DBM 22u
 
-#define GDFU_PROFILE_ID_433 1u
-#define GDFU_PROFILE_ID_868 2u
-#define GDFU_PROFILE_ID_915 3u
+#define GDFU_PROFILE_ID_433    1u
+#define GDFU_PROFILE_ID_868    2u
+#define GDFU_PROFILE_ID_915    3u
+#define GDFU_PROFILE_ID_CUSTOM 0xFFu
 
 typedef enum {
     GDFU_PROFILE_433 = GDFU_PROFILE_ID_433,
     GDFU_PROFILE_868 = GDFU_PROFILE_ID_868,
     GDFU_PROFILE_915 = GDFU_PROFILE_ID_915,
+    GDFU_PROFILE_CUSTOM = GDFU_PROFILE_ID_CUSTOM,
 } gdfu_profile_id_t;
+
+#define GDFU_RF_MODE_NARROW 0u
+#define GDFU_RF_MODE_WIDE   1u
+
+#define GDFU_RX_BANDWIDTH_NARROW_HZ 187200u
+#define GDFU_RX_BANDWIDTH_WIDE_HZ   467000u
+#define GDFU_BITRATE_WIDE_BPS       250000u
+#define GDFU_DEVIATION_WIDE_HZ      100000u
+#define GDFU_RX_BW_REG_NARROW       0x12u
+#define GDFU_RX_BW_REG_WIDE         0x09u
 
 #ifndef GDFU_PROFILE
 #define GDFU_PROFILE GDFU_PROFILE_ID_433

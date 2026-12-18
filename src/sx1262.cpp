@@ -2,6 +2,9 @@
 
 #include <Arduino.h>
 #include <SPI.h>
+#ifdef ARDUINO_ARCH_ESP32
+#include <driver/rtc_io.h>
+#endif
 
 #include "gdfu_config.h"
 
@@ -47,9 +50,70 @@ SPIClass spi(FSPI);
 #ifndef SX1262_PIN_RXEN
 #define SX1262_PIN_RXEN SX1262_PIN_NC
 #endif
+#ifndef SX1262_PIN_PA_POWER
+#define SX1262_PIN_PA_POWER SX1262_PIN_NC
+#endif
+#ifndef SX1262_PIN_FEM_CSD
+#define SX1262_PIN_FEM_CSD SX1262_PIN_NC
+#endif
+#ifndef SX1262_PIN_FEM_CTX
+#define SX1262_PIN_FEM_CTX SX1262_PIN_NC
+#endif
+#ifndef SX1262_FEM_RX_LNA
+#define SX1262_FEM_RX_LNA 0
+#endif
+
+#ifdef ARDUINO_ARCH_ESP32
+void releaseFemHold(uint8_t pin) {
+    if (pin == SX1262_PIN_NC)
+        return;
+    const gpio_num_t gpio = static_cast<gpio_num_t>(pin);
+    if (rtc_gpio_is_valid_gpio(gpio)) {
+        rtc_gpio_hold_dis(gpio);
+    } else if (GPIO_IS_VALID_OUTPUT_GPIO(gpio)) {
+        gpio_hold_dis(gpio);
+    }
+}
+#endif
+
+void initFemPins() {
+#ifdef ARDUINO_ARCH_ESP32
+    releaseFemHold(SX1262_PIN_PA_POWER);
+    releaseFemHold(SX1262_PIN_FEM_CSD);
+    releaseFemHold(SX1262_PIN_FEM_CTX);
+#endif
+    if (SX1262_PIN_PA_POWER != SX1262_PIN_NC) {
+        pinMode(SX1262_PIN_PA_POWER, OUTPUT);
+        digitalWrite(SX1262_PIN_PA_POWER, HIGH);
+        delay(5);
+    }
+    if (SX1262_PIN_FEM_CSD != SX1262_PIN_NC) {
+        pinMode(SX1262_PIN_FEM_CSD, OUTPUT);
+        digitalWrite(SX1262_PIN_FEM_CSD, HIGH);
+    }
+    if (SX1262_PIN_FEM_CTX != SX1262_PIN_NC) {
+        pinMode(SX1262_PIN_FEM_CTX, OUTPUT);
+        digitalWrite(SX1262_PIN_FEM_CTX, HIGH); // RX bypass default (safe for close-range bench testing)
+    }
+}
+
+void shutdownFemPins() {
+    if (SX1262_PIN_FEM_CSD != SX1262_PIN_NC)
+        digitalWrite(SX1262_PIN_FEM_CSD, LOW);
+    if (SX1262_PIN_PA_POWER != SX1262_PIN_NC)
+        digitalWrite(SX1262_PIN_PA_POWER, LOW);
+}
+
 void setRxEnable(bool on) {
     if (SX1262_PIN_RXEN != SX1262_PIN_NC)
         digitalWrite(SX1262_PIN_RXEN, on ? HIGH : LOW);
+    if (SX1262_PIN_FEM_CTX != SX1262_PIN_NC) {
+#if SX1262_FEM_RX_LNA
+        digitalWrite(SX1262_PIN_FEM_CTX, on ? LOW : HIGH);
+#else
+        digitalWrite(SX1262_PIN_FEM_CTX, HIGH);
+#endif
+    }
 }
 
 int waitBusy(uint32_t timeout_us) {
@@ -146,6 +210,7 @@ void sx1262_set_config(const SX1262Config &next_config) { config = next_config; 
 
 int sx1262_sleep() {
     setRxEnable(false);
+    shutdownFemPins();
     if (waitBusy(10000) != SX1262_OK)
         return SX1262_ERR_BUSY;
     const uint8_t command[] = {OP_SET_SLEEP, 0x00};
@@ -153,6 +218,7 @@ int sx1262_sleep() {
 }
 
 int sx1262_init() {
+    initFemPins();
     pinMode(config.pins.cs, OUTPUT);
     digitalWrite(config.pins.cs, HIGH);
     pinMode(config.pins.busy, INPUT);
@@ -174,11 +240,23 @@ int sx1262_init() {
     const uint8_t tcxo[] = {OP_SET_DIO3_AS_TCXO, 0x02, 0x00, 0x01, 0x40};
     const uint8_t rfsw[] = {OP_SET_DIO2_AS_RF_SWITCH, 0x01};
     const uint8_t cal[] = {OP_CALIBRATE, 0x7F};
-    const uint8_t cal_image[] = {
-        OP_CALIBRATE_IMAGE,
-        static_cast<uint8_t>(config.frequency_hz > 900000000u ? 0xE1 : 0xD7),
-        static_cast<uint8_t>(config.frequency_hz > 900000000u ? 0xE9 : config.frequency_hz > 800000000u ? 0xD8 : 0xDB),
-    };
+    uint32_t mhz = config.frequency_hz / 1000000u;
+    uint8_t cimg_lo = 0x6Bu, cimg_hi = 0x6Fu;
+    if (mhz >= 902u && mhz <= 928u) {
+        cimg_lo = 0xE1u; cimg_hi = 0xE9u;
+    } else if (mhz >= 863u && mhz <= 870u) {
+        cimg_lo = 0xD7u; cimg_hi = 0xDBu;
+    } else if (mhz >= 779u && mhz <= 787u) {
+        cimg_lo = 0xC1u; cimg_hi = 0xC5u;
+    } else if (mhz >= 470u && mhz <= 510u) {
+        cimg_lo = 0x75u; cimg_hi = 0x81u;
+    } else if (mhz >= 430u && mhz <= 440u) {
+        cimg_lo = 0x6Bu; cimg_hi = 0x6Fu;
+    } else {
+        cimg_lo = static_cast<uint8_t>(((mhz > 5u ? mhz - 5u : 0u) / 4u) | 1u);
+        cimg_hi = static_cast<uint8_t>(((mhz + 8u) / 4u) | 1u);
+    }
+    const uint8_t cal_image[] = {OP_CALIBRATE_IMAGE, cimg_lo, cimg_hi};
     const uint8_t packet_type[] = {OP_SET_PACKET_TYPE, 0x00};
     // After TX_DONE fall back to STDBY_XOSC, not STDBY_RC: the TCXO keeps running.
     const uint8_t fallback[] = {OP_SET_RX_TX_FALLBACK_MODE, 0x30};
@@ -201,16 +279,19 @@ int sx1262_init() {
     frequency_command[4] = static_cast<uint8_t>(frequency);
     const uint8_t pa[] = {OP_SET_PA_CONFIG, 0x04, 0x07, 0x00, 0x01};
     const uint8_t tx[] = {OP_SET_TX_PARAMS, static_cast<uint8_t>(config.tx_power_dbm), 0x04};
-    const uint32_t bitrate = (32u * XTAL_HZ) / GDFU_BITRATE_BPS;
+    const uint32_t bitrate_bps = (config.rf_mode == GDFU_RF_MODE_WIDE) ? GDFU_BITRATE_WIDE_BPS : GDFU_BITRATE_BPS;
+    const uint32_t dev_hz = (config.rf_mode == GDFU_RF_MODE_WIDE) ? GDFU_DEVIATION_WIDE_HZ : GDFU_DEVIATION_HZ;
+    const uint8_t rx_bw_reg = (config.rf_mode == GDFU_RF_MODE_WIDE) ? GDFU_RX_BW_REG_WIDE : GDFU_RX_BW_REG_NARROW;
+    const uint32_t bitrate = (32u * XTAL_HZ) / bitrate_bps;
     const uint32_t deviation =
-        static_cast<uint32_t>((static_cast<uint64_t>(GDFU_DEVIATION_HZ) << 25) / XTAL_HZ);
+        static_cast<uint32_t>((static_cast<uint64_t>(dev_hz) << 25) / XTAL_HZ);
     const uint8_t modulation[] = {
         OP_SET_MODULATION_PARAMS,
         static_cast<uint8_t>(bitrate >> 16),
         static_cast<uint8_t>(bitrate >> 8),
         static_cast<uint8_t>(bitrate),
         0x09,
-        0x12, // rxBw = 187.2 kHz DSB (Semtech SX126X_GFSK_BW_187200), all profiles
+        rx_bw_reg,
         static_cast<uint8_t>(deviation >> 16),
         static_cast<uint8_t>(deviation >> 8),
         static_cast<uint8_t>(deviation),

@@ -7,31 +7,36 @@ void gdfu_proxy_init(gdfu_proxy_state_t *state) {
     state->phase = GDFU_PROXY_IDLE;
 }
 
+static void store_beacon(gdfu_proxy_beacon_t *slot, uint32_t target_id, uint8_t profile, uint8_t board,
+                         uint8_t caps, const uint8_t *nonce, size_t nonce_len, int8_t rssi, uint32_t now_ms) {
+    slot->target_id = target_id;
+    slot->profile = profile;
+    slot->board = board;
+    slot->caps = caps;
+    memset(slot->nonce, 0, sizeof(slot->nonce));
+    if (nonce != NULL && nonce_len > 0u) {
+        size_t n = nonce_len < GDFU_PROXY_NONCE_LEN ? nonce_len : GDFU_PROXY_NONCE_LEN;
+        memcpy(slot->nonce, nonce, n);
+    }
+    slot->rssi = rssi;
+    slot->last_seen_ms = now_ms;
+}
+
 void gdfu_proxy_on_beacon(gdfu_proxy_state_t *state, uint32_t target_id, uint8_t profile, uint8_t board,
-                          uint8_t caps, int8_t rssi, uint32_t now_ms) {
+                          uint8_t caps, const uint8_t *nonce, size_t nonce_len, int8_t rssi, uint32_t now_ms) {
     if (target_id == 0u)
         return;
 
     /* update existing */
     for (size_t i = 0; i < state->beacon_count; ++i) {
         if (state->beacons[i].target_id == target_id) {
-            state->beacons[i].profile = profile;
-            state->beacons[i].board = board;
-            state->beacons[i].caps = caps;
-            state->beacons[i].rssi = rssi;
-            state->beacons[i].last_seen_ms = now_ms;
+            store_beacon(&state->beacons[i], target_id, profile, board, caps, nonce, nonce_len, rssi, now_ms);
             return;
         }
     }
 
     if (state->beacon_count < GDFU_PROXY_DISCOVERY_CAPACITY) {
-        size_t idx = state->beacon_count++;
-        state->beacons[idx].target_id = target_id;
-        state->beacons[idx].profile = profile;
-        state->beacons[idx].board = board;
-        state->beacons[idx].caps = caps;
-        state->beacons[idx].rssi = rssi;
-        state->beacons[idx].last_seen_ms = now_ms;
+        store_beacon(&state->beacons[state->beacon_count++], target_id, profile, board, caps, nonce, nonce_len, rssi, now_ms);
         return;
     }
 
@@ -42,12 +47,7 @@ void gdfu_proxy_on_beacon(gdfu_proxy_state_t *state, uint32_t target_id, uint8_t
             oldest = i;
         }
     }
-    state->beacons[oldest].target_id = target_id;
-    state->beacons[oldest].profile = profile;
-    state->beacons[oldest].board = board;
-    state->beacons[oldest].caps = caps;
-    state->beacons[oldest].rssi = rssi;
-    state->beacons[oldest].last_seen_ms = now_ms;
+    store_beacon(&state->beacons[oldest], target_id, profile, board, caps, nonce, nonce_len, rssi, now_ms);
 }
 
 uint8_t gdfu_proxy_target_caps(const gdfu_proxy_state_t *state) {
